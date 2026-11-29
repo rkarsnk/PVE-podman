@@ -11,6 +11,9 @@ Podman上でProxmox VE(PVE)をコンテナとして動かすための構成一�
 - ホスト側Linuxブリッジ+Podman bridgeネットワークでコンテナにLAN直結IPを付与し、
   `vmbr0`経由でVMもLAN直結(macvlanを不採用にした経緯は[doc/SPEC.md](doc/SPEC.md) 13節参照)
 - ストレージはディレクトリベースのみ(LVM/ZFS/Cephは非対応)
+- root・一般ユーザーのパスワード等のLinuxアカウント情報は、名前付きボリューム
+  `pve-accounts` に永続化され、コンテナの再起動・再作成でも保持される
+  ([doc/SPEC.md](doc/SPEC.md) 14節)
 
 ## ディレクトリ構成
 
@@ -21,7 +24,8 @@ pve-podman/
 │   ├── entrypoint.sh            # dockur/proxmox オリジナル(無改造)
 │   ├── network.sh               # dockur/proxmox オリジナル(無改造。NETWORK=Nで無効化して使う)
 │   ├── generate-interfaces.sh   # 環境変数からbridge構成のinterfacesを生成
-│   └── entrypoint-wrapper.sh    # generate-interfaces.sh実行後、entrypoint.shへexec
+│   ├── persist-accounts.sh      # /etcのアカウント情報をボリュームへ永続化
+│   └── entrypoint-wrapper.sh    # generate-interfaces.sh・persist-accounts.sh実行後、entrypoint.shへexec
 ├── host/
 │   └── setup-bridge.sh          # Podmanホスト側でLinuxブリッジ+bridgeネットワークを作成(非NixOSホスト向け)
 ├── nixos/
@@ -57,6 +61,7 @@ podman run -d \
   -e PVE_DNS="192.168.1.1" \
   -v pve-var-lib-vz:/var/lib/vz \
   -v pve-cluster:/var/lib/pve-cluster \
+  -v pve-accounts:/var/lib/pve-accounts \
   -v /mnt/vm-images:/mnt/vm-images \
   -p 8006:8006 \
   pve-podman:latest
@@ -86,8 +91,9 @@ Debian以外にNixOSをホストにする場合、[flake.nix](flake.nix) と
 podman stop pve
 ```
 
-再開する場合は `podman start pve`。ボリューム(`pve-var-lib-vz`, `pve-cluster`)は
-そのまま残るため、VMディスクやクラスタ設定は失われない。
+再開する場合は `podman start pve`。ボリューム(`pve-var-lib-vz`, `pve-cluster`,
+`pve-accounts`)はそのまま残るため、VMディスクやクラスタ設定、アカウント情報は
+失われない。
 
 ### 完全に破棄
 
@@ -97,7 +103,7 @@ podman rm -f pve
 
 # ボリューム削除(VMディスク・クラスタ設定も消える。事前にdoc/BACKUP.mdの手順で
 # バックアップを取っていない場合、この操作で復元不能になる)
-podman volume rm pve-var-lib-vz pve-cluster
+podman volume rm pve-var-lib-vz pve-cluster pve-accounts
 
 # bridgeネットワーク削除(ホスト側Linuxブリッジ自体は別途 `ip link del br-pve` 等が必要)
 podman network rm pve-bridge
@@ -109,7 +115,7 @@ podman network rm pve-bridge
 
 ## バックアップ / マイグレーション
 
-ボリューム(`pve-var-lib-vz`, `pve-cluster`)のエクスポート/インポート手順は
+ボリューム(`pve-var-lib-vz`, `pve-cluster`, `pve-accounts`)のエクスポート/インポート手順は
 [doc/BACKUP.md](doc/BACKUP.md) を参照。
 
 ## 検証状況

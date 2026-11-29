@@ -2,14 +2,15 @@
 
 最終更新: 2026-08-16
 
-[SPEC.md](SPEC.md) 決定事項8の通り、永続データは以下2つのPodmanボリュームに
+[SPEC.md](SPEC.md) 決定事項8の通り、永続データは以下3つのPodmanボリュームに
 集約されている。ホスト入れ替え(マイグレーション)や定期バックアップは、
-この2ボリュームのエクスポート/インポートで完結する。
+この3ボリュームのエクスポート/インポートで完結する。
 
 | ボリューム名 | マウント先 | 内容 |
 |---|---|---|
 | `pve-var-lib-vz` | `/var/lib/vz` | VMディスク(qcow2)、ISO、テンプレート等 |
 | `pve-cluster` | `/var/lib/pve-cluster` | pmxcfs(クラスタ設定DB) |
+| `pve-accounts` | `/var/lib/pve-accounts` | Linuxアカウントデータベース(`/etc/passwd`・`shadow`等の保存コピー。SPEC.md 14節) |
 
 コンテナ名は本手順書では `pve` とする(SPEC.md 8節の実行例と同じ)。
 
@@ -36,6 +37,7 @@ cd /path/to/backup/$(date +%Y%m%d)
 
 podman volume export pve-var-lib-vz -o pve-var-lib-vz.tar
 podman volume export pve-cluster    -o pve-cluster.tar
+podman volume export pve-accounts   -o pve-accounts.tar
 ```
 
 VMディスク量に比例して `pve-var-lib-vz.tar` が大きくなる。保存先の空き容量を
@@ -51,7 +53,7 @@ podman start pve
 
 ### 2.1 転送
 
-`pve-var-lib-vz.tar` と `pve-cluster.tar` を新ホストへ転送する(`scp`、
+`pve-var-lib-vz.tar`、`pve-cluster.tar`、`pve-accounts.tar` を新ホストへ転送する(`scp`、
 外付けディスク等)。
 
 ### 2.2 新ホスト側の準備
@@ -70,9 +72,11 @@ podman build -t pve-podman:latest .
 ```bash
 podman volume create pve-var-lib-vz
 podman volume create pve-cluster
+podman volume create pve-accounts
 
 podman volume import pve-var-lib-vz pve-var-lib-vz.tar
 podman volume import pve-cluster    pve-cluster.tar
+podman volume import pve-accounts   pve-accounts.tar
 ```
 
 ### 2.4 コンテナ起動
@@ -95,6 +99,9 @@ LAN上から完全に落ちてから起動すること。IP重複はネットワ
 - エクスポート/インポートはボリューム単位の完全コピーであり、増分バックアップ
   ではない。頻度が高い運用が必要な場合は、PVE標準の `vzdump`(VM単位の
   バックアップ)との併用を検討する。
+- `pve-accounts` ボリュームをインポートしない場合、root・一般ユーザーの
+  パスワードは環境変数 `PASSWORD` の初期値に戻り、追加した一般ユーザーは
+  消える (SPEC.md 14節)。
 - `pve-cluster` ボリュームにはクラスタ固有のノードID・証明書が含まれる。
   同一ホスト名/IPで別クラスタとして再構築したい場合(単純な設定引き継ぎでは
   なく作り直したい場合)は、このボリュームをインポートせず空のまま初回起動し、
