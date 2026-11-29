@@ -4,6 +4,8 @@
 # 変更点:
 #   - ENTRYPOINT を entrypoint-wrapper.sh に変更(bridge用ネットワーク設定を先に実行するため)
 #   - src/ に generate-interfaces.sh, entrypoint-wrapper.sh を追加
+#   - アカウントデータベースの永続化 (persist-accounts.sh、systemd timer、
+#     /var/lib/pve-accounts ボリューム。doc/SPEC.md 14節)
 # 詳細は doc/SPEC.md を参照。
 
 FROM --platform=linux/amd64 debian:trixie-slim AS base-amd64
@@ -151,6 +153,44 @@ Description=Keyboard Request Target
 [Target]
 KBR
 
+  # Persist the account database (/etc/passwd, /etc/shadow, ...) on the
+  # pve-accounts volume (doc/SPEC.md section 14). The save side is a
+  # systemd timer plus a shutdown hook; the restore side runs in
+  # entrypoint-wrapper.sh before entrypoint.sh.
+  cat >/etc/systemd/system/pve-accounts-save.service <<UNIT
+[Unit]
+Description=Save account database to the pve-accounts volume
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/persist-accounts.sh save
+UNIT
+
+  cat >/etc/systemd/system/pve-accounts-save.timer <<UNIT
+[Unit]
+Description=Periodically save the account database
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+Unit=pve-accounts-save.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+  mkdir -p /etc/systemd/system/timers.target.wants
+  ln -sf /etc/systemd/system/pve-accounts-save.timer \
+    /etc/systemd/system/timers.target.wants/pve-accounts-save.timer
+
+  mkdir -p /usr/lib/systemd/system-shutdown
+  cat >/usr/lib/systemd/system-shutdown/pve-accounts-save.shutdown <<UNIT
+#!/bin/sh
+exec /usr/local/bin/persist-accounts.sh save
+UNIT
+  chmod +x /usr/lib/systemd/system-shutdown/pve-accounts-save.shutdown
+
   # Fix ifupdown2-pre.service for container (no udev)
   mkdir -p /etc/systemd/system/ifupdown2-pre.service.d
   cat >/etc/systemd/system/ifupdown2-pre.service.d/override.conf <<IUD
@@ -242,6 +282,7 @@ EXPOSE 8006
 
 VOLUME /var/lib/vz
 VOLUME /var/lib/pve-cluster
+VOLUME /var/lib/pve-accounts
 
 STOPSIGNAL SIGRTMIN+3
 HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \

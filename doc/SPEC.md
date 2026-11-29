@@ -142,7 +142,8 @@ pve-podman/
 │   ├── entrypoint.sh            # dockur/proxmox オリジナル(無改造)
 │   ├── network.sh               # dockur/proxmox オリジナル(無改造。NETWORK=Nで無効化して使う)
 │   ├── generate-interfaces.sh   # 環境変数からbridge構成のinterfacesを生成
-│   └── entrypoint-wrapper.sh    # generate-interfaces.sh実行後、entrypoint.shへexec
+│   ├── persist-accounts.sh      # /etcのアカウント情報をボリュームへ永続化
+│   └── entrypoint-wrapper.sh    # generate-interfaces.sh・persist-accounts.sh実行後、entrypoint.shへexec
 ├── host/
 │   └── setup-bridge.sh          # Podmanホスト側でLinuxブリッジ+bridgeネットワークを作成(非NixOSホスト向け)
 ├── nixos/
@@ -168,7 +169,7 @@ NAT構成処理(`configureNAT`)がスキップされる仕組みになってい�
 | `NETWORK` | **はい(`N`固定)** | - | dockur標準のNAT機構を無効化するため必ず `N` を指定 |
 | `REQUIRE_KVM` | いいえ | `Y` | `/dev/kvm` の必須チェック有無 |
 | `REQUIRE_FUSE` | いいえ | `Y` | `/dev/fuse` の必須チェック有無(pmxcfsに必要) |
-| `PASSWORD` | いいえ | `root` | rootパスワード |
+| `PASSWORD` | いいえ | `root` | rootパスワード(初回起動時のみ有効。14節参照) |
 
 ## 11. 実行コマンド例
 
@@ -258,3 +259,46 @@ podman run -d \
    実機での動作検証(特にPVEコンテナ内でVM/ネストしたLXCを起動し、
    LAN内の別端末からそのMACへのフレームが正しく往復することの確認)は
    まだ行っていない。6節の実機検証はmacvlan方式時点のものである点に注意。
+
+## 14. アカウント情報の永続化 (2026-11-29 追記)
+
+1. **問題**: (1) `entrypoint.sh` (dockur/proxmox オリジナル) は起動のたびに
+   環境変数 `PASSWORD` / `PASSWORD_HASH` で root パスワードを再設定
+   (chpasswd) するため、変更した root パスワードが再起動で初期値に
+   戻ってしまう。(2) `/etc/passwd`・`/etc/shadow` 等のアカウント
+   データベースはコンテナの書き込みレイヤー上にあるため、一般ユーザーの
+   追加やパスワード変更がコンテナの再作成で消えてしまう。
+2. **方式**: アカウントデータベース (`passwd`, `group`, `shadow`,
+   `gshadow`, `subuid`, `subgid`) の保存コピーを名前付きボリューム
+   `pve-accounts` (`/var/lib/pve-accounts`) に置き、`src/persist-accounts.sh`
+   で双方向に同期する。
+   - 起動時: `entrypoint-wrapper.sh` が `entrypoint.sh` の前に
+     `persist-accounts.sh restore` を実行し、保存済みファイルを `/etc` へ
+     復元する。あわせて復元後の root ハッシュを `PASSWORD_HASH` 環境変数に
+     セットしてから `entrypoint.sh` へ exec するため、`entrypoint.sh` の
+     chpasswd は同じハッシュを再適用するだけになり、実質的に無害化される
+     (`entrypoint.sh` 自体は無改造のまま)。
+   - 稼働中: systemd の `pve-accounts-save.timer` (1分間隔) と
+     シャットダウンフック (`system-shutdown`) が
+     `persist-accounts.sh save` を実行し、`/etc` 側の変更をボリュームへ
+     反映する。
+3. **環境変数の意味の変化**: `PASSWORD` / `PASSWORD_HASH` は、保存済みの
+   アカウント情報が無い初回起動時のみ有効になる。運用開始後に root
+   パスワードを強制的に初期化したい場合は、コンテナ停止中に
+   `pve-accounts` ボリューム内のファイル (特に `shadow`) を削除してから
+   起動すること。
+4. **対象範囲**: ここでいうアカウントは Linux のアカウント
+   (PVE Web UI の PAM リアルム認証はこちらを使う)。PVE 独自レルム
+   (pve レルム) のユーザーは `/etc/pve` (pmxcfs) 側に保存され、
+   `pve-cluster` ボリュームで従来通り永続化されるため対象外。
+5. **バックアップ**: `pve-accounts` は他の2ボリュームと同様、
+   [BACKUP.md](BACKUP.md) のエクスポート/インポート対象に含める。
+   インポートしない場合、パスワードは環境変数の初期値に戻る。
+6. **検証状況 (2026-11-29)**: 非特権LXC上のDockerでイメージをビルドし、
+   テスト用ボリュームを付けて起動、`REQUIRE_KVM=N`・`REQUIRE_FUSE=N`・
+   `DEBUG=Y` でPVEサービス自体の起動は対象外として、永続化の仕組みのみを
+   検証した。rootパスワードの変更と一般ユーザー追加が保存タイマーで
+   ボリュームへ反映されること、コンテナの再起動後も、削除・再作成後も
+   (環境変数 `PASSWORD` に初期値を渡したままでも) 変更後のハッシュと
+   追加ユーザーが保持されることを確認済み。実機 (Podman + NixOSモジュール)
+   での確認は未実施。
